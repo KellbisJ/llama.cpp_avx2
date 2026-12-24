@@ -4145,34 +4145,61 @@ void ggml_vec_dot_iq4_xs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const v
 
 #if defined __AVX2__
 
-    const __m128i values128 = _mm_loadu_si128((const __m128i*)kvalues_iq4nl);
-    const __m128i m4b  = _mm_set1_epi8(0x0f);
+    // sub-block k (of 8) scale as a broadcast: bytes 2k, 2k+1 of the 8 int16 scales in both lanes
+    static const uint8_t kscale_shuf[8][32] __attribute__((aligned(32))) = {
+        {0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1},
+        {2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3},
+        {4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5},
+        {6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7},
+        {8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9},
+        {10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11},
+        {12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13},
+        {14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15},
+    };
+
+    const __m256i values256 = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *) kvalues_iq4nl));
+    const __m256i m4b256 = _mm256_set1_epi8(0x0f);
+    const __m128i m4b128 = _mm_set1_epi8(0x0f);
+    const __m128i m3     = _mm_set1_epi16(3);
+    const __m128i sh_lo  = _mm_set_epi32(6, 4, 2, 0);
+    const __m128i sh_hi  = _mm_set_epi32(14, 12, 10, 8);
+    const __m128i sub32  = _mm_set1_epi16(32);
 
     __m256 accum = _mm256_setzero_ps();
     for (int ibl = 0; ibl < nb; ++ibl) {
         const uint8_t * qs = x[ibl].qs;
         const int8_t  * q8 = y[ibl].qs;
-        uint16_t sh = x[ibl].scales_h;
+        _mm_prefetch((const char *) (qs + 256), _MM_HINT_T0);
+        _mm_prefetch((const char *) (qs + 320), _MM_HINT_T0);
+
+        // the 8 sub-block scales: 4 bits in scales_l (two per byte), 2 in scales_h, offset by 32
+        uint32_t sl4;
+        memcpy(&sl4, x[ibl].scales_l, sizeof(sl4));
+        const __m128i sl  = _mm_cvtsi32_si128((int) sl4);
+        const __m128i slo = _mm_cvtepu8_epi16(_mm_unpacklo_epi8(_mm_and_si128(sl, m4b128),
+                                                                 _mm_and_si128(_mm_srli_epi16(sl, 4), m4b128)));
+        const __m128i sh  = _mm_set1_epi32((int) x[ibl].scales_h);
+        const __m128i shi = _mm_packus_epi32(_mm_and_si128(_mm_srlv_epi32(sh, sh_lo), m3),
+                                             _mm_and_si128(_mm_srlv_epi32(sh, sh_hi), m3));
+        const __m256i sc  = _mm256_broadcastsi128_si256(_mm_sub_epi16(_mm_or_si128(slo, _mm_slli_epi16(shi, 4)), sub32));
+
         __m256i sumi1 = _mm256_setzero_si256();
         __m256i sumi2 = _mm256_setzero_si256();
         for (int ib = 0; ib < QK_K/32; ib += 2) {
-            const __m128i q4bits_1 = _mm_loadu_si128((const __m128i*)qs);  qs += 16;
-            const __m128i q4bits_2 = _mm_loadu_si128((const __m128i*)qs);  qs += 16;
-            const __m256i q8b_1 = _mm256_loadu_si256((const __m256i *)q8); q8 += 32;
-            const __m256i q8b_2 = _mm256_loadu_si256((const __m256i *)q8); q8 += 32;
-            const __m256i q4b_1 = MM256_SET_M128I(_mm_shuffle_epi8(values128, _mm_and_si128(_mm_srli_epi16(q4bits_1, 4), m4b)),
-                                                  _mm_shuffle_epi8(values128, _mm_and_si128(q4bits_1, m4b)));
-            const __m256i q4b_2 = MM256_SET_M128I(_mm_shuffle_epi8(values128, _mm_and_si128(_mm_srli_epi16(q4bits_2, 4), m4b)),
-                                                  _mm_shuffle_epi8(values128, _mm_and_si128(q4bits_2, m4b)));
+            const __m256i q4bits = _mm256_loadu_si256((const __m256i *) qs); qs += 32;
+            const __m256i q8b_1 = _mm256_loadu_si256((const __m256i *) q8); q8 += 32;
+            const __m256i q8b_2 = _mm256_loadu_si256((const __m256i *) q8); q8 += 32;
+            // the 32 bytes are two sub-blocks: low nibbles in the low lanes, high nibbles in the high lanes
+            const __m256i q4lo = _mm256_shuffle_epi8(values256, _mm256_and_si256(q4bits, m4b256));
+            const __m256i q4hi = _mm256_shuffle_epi8(values256, _mm256_and_si256(_mm256_srli_epi16(q4bits, 4), m4b256));
+            const __m256i q4b_1 = _mm256_permute2x128_si256(q4lo, q4hi, 0x20);
+            const __m256i q4b_2 = _mm256_permute2x128_si256(q4lo, q4hi, 0x31);
             const __m256i p16_1 = mul_add_epi8(q4b_1, q8b_1);
             const __m256i p16_2 = mul_add_epi8(q4b_2, q8b_2);
-            const int16_t ls1 = ((x[ibl].scales_l[ib/2] & 0xf) | ((sh << 4) & 0x30)) - 32;
-            const int16_t ls2 = ((x[ibl].scales_l[ib/2] >>  4) | ((sh << 2) & 0x30)) - 32;
-            sh >>= 4;
-            const __m256i p_1 = _mm256_madd_epi16(p16_1, _mm256_set1_epi16(ls1));
-            const __m256i p_2 = _mm256_madd_epi16(p16_2, _mm256_set1_epi16(ls2));
-            sumi1 = _mm256_add_epi32(p_1, sumi1);
-            sumi2 = _mm256_add_epi32(p_2, sumi2);
+            const __m256i s_1 = _mm256_shuffle_epi8(sc, _mm256_load_si256((const __m256i *) kscale_shuf[ib]));
+            const __m256i s_2 = _mm256_shuffle_epi8(sc, _mm256_load_si256((const __m256i *) kscale_shuf[ib + 1]));
+            sumi1 = _mm256_add_epi32(sumi1, _mm256_madd_epi16(p16_1, s_1));
+            sumi2 = _mm256_add_epi32(sumi2, _mm256_madd_epi16(p16_2, s_2));
         }
         accum = _mm256_fmadd_ps(_mm256_set1_ps(GGML_CPU_FP16_TO_FP32(x[ibl].d)*y[ibl].d),
                 _mm256_cvtepi32_ps(_mm256_add_epi32(sumi1, sumi2)), accum);
